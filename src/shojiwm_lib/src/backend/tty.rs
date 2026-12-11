@@ -2869,7 +2869,12 @@ pub fn device_added(
         allocator,
         exporter,
         Some(gbm.clone()),
-        [Format::Abgr2101010, Format::Argb2101010, Format::Argb8888],
+        if std::env::var_os("SHOJI_FORCE_10BIT").is_some() {
+            vec![Format::Abgr2101010, Format::Argb2101010, Format::Argb8888]
+        } else {
+            // Prefer 8-bit ARGB8888/XRGB8888 on SDR outputs so Intel i915 FBC activates
+            vec![Format::Xrgb8888, Format::Argb8888, Format::Abgr2101010, Format::Argb2101010]
+        },
         render_formats,
     );
 
@@ -14247,15 +14252,23 @@ fn reset_surface_after_commit_failure(
         "resetting tty surface after failed atomic commit test"
     );
     connector_disconnected(state, node, crtc, connector.clone());
-    if let Err(err) = connector_connected(state, node, crtc, connector) {
+    if let Err(err) = connector_connected(state, node, crtc, connector.clone()) {
         // Leave this output disconnected rather than killing the session:
-        // other outputs keep working, and a later hotplug event retries.
+        // other outputs keep working. Do not rely on a later hotplug event
+        // to retry: the scanner already holds this connector as connected,
+        // so no rescan will offer it again (the same trap `device_changed`
+        // documents for its connect path). The usual cause here is
+        // transient -- the first post-resume commit runs before DRM master
+        // is fully back and fails with EACCES, which smithay reports as a
+        // test failure -- so hand the connector to the retry queue, which
+        // re-attempts from the maintenance tick until master is available.
         warn!(
             ?node,
             ?crtc,
             ?err,
-            "failed to reconnect output after surface reset",
+            "failed to reconnect output after surface reset; queueing retry",
         );
+        queue_connector_retry(state, node, crtc, connector);
     }
     state.request_full_damage();
     Ok(())
